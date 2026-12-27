@@ -18,7 +18,7 @@ export function SyntheticFields({ code, count, onCode, onCount }: { code: string
       <Field label="JavaScript">
         <CodeEditor label="JavaScript" value={code} onChange={onCode} />
       </Field>
-      <Field label="Runs (1 to 100000)">
+      <Field label="Total entries to create (1 to 100000)">
         <Input type="number" min={1} max={100000} className="w-40" value={count} onChange={(e) => onCount(e.target.value)} />
       </Field>
       <div className="flex flex-wrap items-center gap-3">
