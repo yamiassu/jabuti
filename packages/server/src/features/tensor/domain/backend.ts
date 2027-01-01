@@ -51,7 +51,9 @@ export interface DeviceOps {
   sum(a: Tensor): Tensor;
   reshape(a: Tensor, shape: number[]): Tensor;
   transpose(a: Tensor): Tensor;
-  matmul(a: Tensor, b: Tensor): Tensor;
+  /** `tb`: a · bᵀ, b stored [N, K]. */
+  matmul(a: Tensor, b: Tensor, tb?: boolean): Tensor;
+  matmulSum(as: Tensor[], ws: Tensor[]): Tensor;
   softmax(a: Tensor): Tensor;
   /** Causal attention of one head ([B, T, hs] each) without the [T, T] scores; `span` > 0 looks back that many tokens at most. */
   attention(q: Tensor, k: Tensor, v: Tensor, scale: number, span: number): Tensor;
