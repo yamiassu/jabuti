@@ -1,11 +1,13 @@
 import { register } from "./app/registry.ts";
 import { bytes } from "./app/text/bytes.ts";
 import { audioMuLaw, imagePatch, videoFrames } from "./app/media/index.ts";
+import { meshGlb } from "./app/media/glb.ts";
 
 register(bytes);
 register(imagePatch());
 register(audioMuLaw());
 register(videoFrames());
+register(meshGlb());
 
 export { trainBPEWeighted, efficiency, type Corpus } from "./app/text/bpe-train.ts";
 export * from "./domain/tokenizer.ts";
@@ -15,3 +17,4 @@ export { ensureTokenizers, type TokenizerSpec } from "./domain/spec.ts";
 export { trainBPE } from "./app/text/bpe-train.ts";
 export { compare } from "./app/compare.ts";
 export { imagePatch, audioMuLaw, videoFrames, type Image, type Audio, type Video } from "./app/media/index.ts";
+export { meshGlb, decodeGlb, type Mesh } from "./app/media/glb.ts";

@@ -126,7 +126,7 @@ export const STUDIO_TOOLS: StudioTool[] = [
   {
     name: "add_folder_source",
     description: "Register a folder on the model server's machine as a dataset source.",
-    props: { id: s("Source name"), path: s("Folder path"), modality: e("What the folder contains", ["text", "image", "audio", "video"]), license: s("Licence, optional") },
+    props: { id: s("Source name"), path: s("Folder path"), modality: e("What the folder contains", ["text", "image", "audio", "video", "3d"]), license: s("Licence, optional") },
     required: ["id", "path"],
     run: (x) =>
       edit((w) => {

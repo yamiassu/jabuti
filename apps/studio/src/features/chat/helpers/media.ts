@@ -1,6 +1,6 @@
 import type { Att } from "../domain/types";
 
-const b64 = (b: Blob) =>
+export const b64 = (b: Blob) =>
   new Promise<string>((ok, fail) => {
     const r = new FileReader();
     r.onload = () => ok(String(r.result).split(",")[1] ?? "");

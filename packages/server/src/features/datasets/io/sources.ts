@@ -19,7 +19,7 @@ const govern = (c: SourceConfig, s: Sample): Sample | null => {
   return s;
 };
 
-const EXT: Record<string, RegExp> = { image: /\.(png|jpe?g|webp|gif|bmp)$/i, audio: /\.(wav|mp3|flac|ogg|opus|m4a|aac)$/i, video: /\.(mp4|webm|mkv|mov|avi)$/i };
+const EXT: Record<string, RegExp> = { image: /\.(png|jpe?g|webp|gif|bmp)$/i, audio: /\.(wav|mp3|flac|ogg|opus|m4a|aac)$/i, video: /\.(mp4|webm|mkv|mov|avi)$/i, "3d": /\.glb$/i };
 export const norm = (p: string) => p.toLowerCase().replace(/\s+/g, " ").trim();
 
 /** A source's rules (deletion list, PII, dedup) as one filter over its samples; dedup remembers what this filter has already seen. */
