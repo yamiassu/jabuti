@@ -3163,9 +3163,29 @@
   "id{0} do token {1} (clique para copiar)",
   "token id{0} {1}（点击复制）"
  ],
- "How text, images, audio and video are cut into the pieces the model reads. Fewer tokens per word is cheaper to train on.": [
-  "Como texto, imagens, áudio e vídeo são cortados nas peças que o modelo lê. Menos tokens por palavra deixa o treino mais barato.",
-  "文本、图片、音频和视频如何切分为模型读取的片段。每个词的 token 越少，训练越省。"
+ "How text, images, audio, video and 3D models are cut into the pieces the model reads. Fewer tokens per word is cheaper to train on.": [
+  "Como texto, imagens, áudio, vídeo e modelos 3D são cortados nas peças que o modelo lê. Menos tokens por palavra deixa o treino mais barato.",
+  "文本、图片、音频、视频和 3D 模型如何切分为模型读取的片段。每个词的 token 越少，训练越省。"
+ ],
+ "3D models (.glb)": [
+  "Modelos 3D (.glb)",
+  "3D 模型 (.glb)"
+ ],
+ "Pick a file to see its tokens and what they decode back to.": [
+  "Escolha um arquivo para ver os tokens e o que eles decodificam de volta.",
+  "选择一个文件，查看它的 token 以及解码后的结果。"
+ ],
+ "File": [
+  "Arquivo",
+  "文件"
+ ],
+ "Rotate": [
+  "Girar",
+  "旋转"
+ ],
+ "What the model sees": [
+  "O que o modelo vê",
+  "模型看到的内容"
  ],
  "New tokenizer": [
   "Novo tokenizador",

@@ -14,6 +14,7 @@ import { EfficiencyDialog } from "@/features/tokenizers/ui/efficiency-dialog";
 import { ExportDialog } from "@/features/hub/ui/export-dialog";
 import type { HubTarget } from "@/features/hub/io/query";
 import { TrainDialog } from "@/features/tokenizers/ui/train-dialog";
+import { MediaDialog } from "@/features/tokenizers/ui/media-dialog";
 import { TryDialog } from "@/features/tokenizers/ui/try-dialog";
 import { Tokenizer } from "@/features/workspace/domain/schemas";
 
@@ -33,7 +34,7 @@ export function Tokenizers() {
       <PageHeader
         crumbs={[{ label: "Tokenizers" }]}
         title="Tokenizers"
-        description={"How text, images, audio and video are cut into the pieces the model reads. Fewer tokens per word is cheaper to train on."}
+        description={"How text, images, audio, video and 3D models are cut into the pieces the model reads. Fewer tokens per word is cheaper to train on."}
       >
         <div className="flex flex-wrap items-center gap-2">
           <Button variant="outline" onClick={() => setComparing(true)}>
@@ -77,11 +78,9 @@ export function Tokenizers() {
                 </TableCell>
                 <TableCell className="w-px">
                   <RowActions>
-                    {t.modality === "text" && (
-                      <Button size="sm" variant="ghost" className="h-7 px-2" onClick={() => setTrying(t)}>
-                        <Play /> Try
-                      </Button>
-                    )}
+                    <Button size="sm" variant="ghost" className="h-7 px-2" onClick={() => setTrying(t)}>
+                      <Play /> Try
+                    </Button>
                     {t.custom && !t.imported && t.id.startsWith("bpe/") && (
                       <Button size="sm" variant="ghost" className="h-7 px-2" onClick={() => setExporting({ kind: "tokenizer", name: t.id })}>
                         <Upload /> Export
@@ -107,7 +106,7 @@ export function Tokenizers() {
         </Table>
       )}
       <Err m={del} />
-      <TryDialog tok={trying} ids={textIds} onClose={() => setTrying(null)} />
+      {trying && trying.modality !== "text" ? <MediaDialog key={trying.id} tok={trying} onClose={() => setTrying(null)} /> : <TryDialog tok={trying} ids={textIds} onClose={() => setTrying(null)} />}
       <ExportDialog target={exporting} onClose={() => setExporting(null)} />
       <TrainDialog open={training} onClose={() => setTraining(false)} />
       <EfficiencyDialog open={comparing} ids={textIds} onClose={() => setComparing(false)} />

@@ -3,7 +3,7 @@ import { isRef, loadWorkspace, openSource, resolveMixture, saveWorkspace } from 
 import { langOf } from "../../bilingual/index.ts";
 import { imported } from "../../hub/index.ts";
 import { refused } from "../../evals/index.ts";
-import { BPE, compare, efficiency, ensureTokenizers, get, list, loadBPE, register, unregister } from "../index.ts";
+import { BPE, compare, efficiency, ensureTokenizers, get, list, loadBPE, register, unregister, type Image, type Mesh } from "../index.ts";
 import { json, type Ctx } from "../../../context.ts";
 
 /** Learns and saves the merges off the main thread, so the server keeps answering. */
@@ -21,6 +21,15 @@ const trainInWorker = (job: unknown) =>
     wk.postMessage(job);
   });
 
+/** A decoded image, video, sound or mesh as JSON the studio can draw. */
+const preview = (d: any) => {
+  const frame = ({ w, h, rgb }: Image) => ({ w, h, rgb: Buffer.from(rgb).toString("base64") });
+  if (d.rgb) return { frames: [frame(d)] };
+  if (d.frames) return { frames: d.frames.map(frame) };
+  if (d.pcm) return { pcm: Array.from(d.pcm as Float32Array), rate: d.rate as number };
+  return { triangles: Array.from((d as Mesh).triangles.subarray(0, 9 * 20_000)) }; // enough to see the shape
+};
+
 /** HTTP routes of the tokenizers feature; `undefined` means "not mine". */
 export const routes =
   (c: Ctx) =>
@@ -28,8 +37,13 @@ export const routes =
     const { workspacePath, ckptPath } = c;
     switch (key) {
       case "POST /api/tokenize": {
-        const t = get(body.tokenizer),
-          ids = t.encode(body.text);
+        const t = get(body.tokenizer);
+        if (body.file) {
+          // media: the ids, and what they decode back to (what the model "sees")
+          const ids = t.encode(new Uint8Array(Buffer.from(String(body.file), "base64")));
+          return json({ ids: [...ids.slice(0, 500)], count: ids.length, ...preview(t.decode(ids)) });
+        }
+        const ids = t.encode(body.text);
         const shown = ids.slice(0, 500),
           pieces: string[] = []; // pieces[i] = text token i completed; "" = a partial UTF-8 character that the next token finishes
         let done = "";

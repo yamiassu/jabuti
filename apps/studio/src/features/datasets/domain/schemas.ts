@@ -61,4 +61,5 @@ export const MODALITIES = [
   ["image", "images"],
   ["audio", "audio"],
   ["video", "video"],
+  ["3d", "3D models (.glb)"],
 ] as const;
