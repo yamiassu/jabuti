@@ -1,5 +1,6 @@
 import { backend } from "../domain/backend.ts";
 import { op, type Tensor } from "../domain/tensor.ts";
+import { embedding } from "./ops.ts";
 
 /** Mixture-of-experts routing ops. Each has a Rust kernel (native backend) and a plain loop that is the reference. */
 
@@ -26,20 +27,29 @@ export const topkGate = (logits: Tensor, k: number) => {
       for (let j = 0; j < k; j++) s += gates[at + j] = Math.exp(row[idx[at + j]!]! - m);
       for (let j = 0; j < k; j++) gates[at + j]! /= s;
     }
-  const out = op(gates, [N, k], [logits], (g) => {
-    const gl = logits.ensureGrad();
+  /** adds the gates' grad `g` into the logits' `gl` */
+  const back = (gl: Float32Array, g: Float32Array) => {
     if (nk) return nk.topkGateBack(gl, g, gates, idx, N, E, k);
     for (let r = 0; r < N; r++) {
       let dot = 0;
       for (let j = 0; j < k; j++) dot += g[r * k + j]! * gates[r * k + j]!;
       for (let j = 0; j < k; j++) gl[r * E + idx[r * k + j]!]! += gates[r * k + j]! * (g[r * k + j]! - dot);
     }
-  });
+  };
+  // [N, E] and [N, k] are small enough that the device run does the routing on the host
+  const out = logits.dev
+    ? backend().dev!.host(logits, gates, [N, k], (g) => {
+        const gl = new Float32Array(logits.size);
+        back(gl, g);
+        return gl;
+      })
+    : op(gates, [N, k], [logits], (g) => back(logits.ensureGrad(), g));
   return { gates: out, idx };
 };
 
 /** Rows `rows` of `src` [N, D] -> [rows.length, D]. */
 export const gatherRows = (src: Tensor, rows: Int32Array) => {
+  if (src.dev) return embedding(src, rows); // the same gather
   const D = src.shape[1]!,
     out = new Float32Array(rows.length * D),
     k = backend().kernels;
@@ -56,6 +66,7 @@ export const gatherRows = (src: Tensor, rows: Int32Array) => {
 
 /** One expert's share of the output: out[rows[i]] += gate(rows[i], slots[i]) * ys[e][i], summed over experts. `ys[e]` holds expert e's results for `rows[e]` (distinct token rows). Gradients reach both the experts and the gates. */
 export const moeCombine = (gates: Tensor, ys: Tensor[], rows: Int32Array[], slots: Int32Array[], N: number) => {
+  if (ys[0]!.dev) return backend().dev!.combine(gates, ys, rows, slots, N);
   const [, K] = gates.shape as [number, number],
     D = ys[0]!.shape[1]!,
     out = new Float32Array(N * D),

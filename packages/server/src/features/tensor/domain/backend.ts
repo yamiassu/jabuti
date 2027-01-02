@@ -61,6 +61,11 @@ export interface DeviceOps {
   layerNorm(x: Tensor, gamma: Tensor, beta: Tensor, eps: number): Tensor;
   embedding(table: Tensor, ids: Int32Array): Tensor;
   crossEntropy(logits: Tensor, targets: Int32Array): Tensor;
+  softCrossEntropy(logits: Tensor, probs: Tensor): Tensor;
+  /** An op computed on the host from `input.data`: `out` goes up, and `back` turns the output grad into the input's. For tiny arrays. */
+  host(input: Tensor, out: Float32Array, shape: number[], back: (g: Float32Array) => Float32Array): Tensor;
+  /** MoE mix, see `moeCombine`. */
+  combine(gates: Tensor, ys: Tensor[], rows: Int32Array[], slots: Int32Array[], N: number): Tensor;
 }
 
 type F = Float32Array;

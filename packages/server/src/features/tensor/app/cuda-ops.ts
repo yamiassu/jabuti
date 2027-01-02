@@ -130,6 +130,35 @@ const defs: Record<string, [string, string]> = {
     sub.f32 %f4, %f4, %f0; lg2.approx.f32 %f5, %f2; mul.f32 %f5, %f5, ${LN2}; sub.f32 %f4, %f4, %f5; neg.f32 %f4, %f4; mul.f32 %f4, %f4, %invN;
     setp.eq.u32 %q1, %r11, 0; @%q1 red.global.add.f32 [%loss], %f4;`,
   ],
+  // cross entropy against target probabilities `q`: a warp per row like `xent` (`n` = rows * 32)
+  sxent: [
+    "p:p q:p loss:p lg:p n:u V:u invN:f",
+    `shr.u32 %r10, %i, 5; and.b32 %r11, %i, 31; mul.lo.u32 %r3, %r10, %V; mov.f32 %f0, ${hex(-Infinity)}; mov.f32 %f2, 0f00000000; mov.f32 %f6, 0f00000000;
+    ${loopS("%r4", "%r11", "%V", `add.u32 %r5, %r3, %r4; ${ldg("%f1", "%lg", "%r5")} max.f32 %f0, %f0, %f1;`)}
+    ${[16, 8, 4, 2, 1].map((o) => `shfl.sync.bfly.b32 %f8, %f0, ${o}, 31, 0xffffffff; max.f32 %f0, %f0, %f8;`).join(" ")}
+    ${loopS("%r4", "%r11", "%V", `add.u32 %r5, %r3, %r4; ${ldg("%f1", "%lg", "%r5")} sub.f32 %f1, %f1, %f0; mul.f32 %f1, %f1, ${LOG2E}; ex2.approx.f32 %f1, %f1; add.f32 %f2, %f2, %f1; ${stg("%f1", "%p", "%r5")}`)}
+    ${[16, 8, 4, 2, 1].map((o) => `shfl.sync.bfly.b32 %f8, %f2, ${o}, 31, 0xffffffff; add.f32 %f2, %f2, %f8;`).join(" ")}
+    rcp.rn.f32 %f3, %f2; lg2.approx.f32 %f5, %f2; mul.f32 %f5, %f5, ${LN2}; add.f32 %f5, %f5, %f0;
+    ${loopS("%r4", "%r11", "%V", `add.u32 %r5, %r3, %r4; ${ldg("%f1", "%p", "%r5")} mul.f32 %f1, %f1, %f3; ${stg("%f1", "%p", "%r5")} ${ldg("%f1", "%lg", "%r5")} sub.f32 %f1, %f5, %f1; ${ldg("%f4", "%q", "%r5", "%d2")} fma.rn.f32 %f6, %f4, %f1, %f6;`)}
+    ${[16, 8, 4, 2, 1].map((o) => `shfl.sync.bfly.b32 %f8, %f6, ${o}, 31, 0xffffffff; add.f32 %f6, %f6, %f8;`).join(" ")}
+    mul.f32 %f6, %f6, %invN; setp.eq.u32 %q1, %r11, 0; @%q1 red.global.add.f32 [%loss], %f6;`,
+  ],
+  sxentb: [
+    "y:p p:p q:p gs:p n:u invN:f",
+    `${ldg("%f0", "%p", "%i")} ${ldg("%f3", "%q", "%i", "%d2")} sub.f32 %f0, %f0, %f3; ld.global.f32 %f1, [%gs]; mul.f32 %f1, %f1, %invN; ${ldg("%f2", "%y", "%i", "%d3")} fma.rn.f32 %f2, %f0, %f1, %f2; ${stg("%f2", "%y", "%i")}`,
+  ],
+  // MoE: o[rows[r]] += w[r] * y[r], and its backward (gy may be null)
+  combf: [
+    "o:p y:p rows:p w:p n:u D:u",
+    `div.u32 %r3, %i, %D; rem.u32 %r4, %i, %D; ${ad("%d0", "%rows", "%r3")} ld.global.u32 %r5, [%d0]; mad.lo.u32 %r6, %r5, %D, %r4;
+    ${ldg("%f0", "%y", "%i", "%d2")} ${ldg("%f1", "%w", "%r3", "%d3")} mul.f32 %f0, %f0, %f1; ${red("%f0", "%o", "%r6")}`,
+  ],
+  combb: [
+    "gy:p gw:p g:p y:p rows:p w:p n:u D:u",
+    `div.u32 %r3, %i, %D; rem.u32 %r4, %i, %D; ${ad("%d0", "%rows", "%r3")} ld.global.u32 %r5, [%d0]; mad.lo.u32 %r6, %r5, %D, %r4;
+    ${ldg("%f0", "%g", "%r6", "%d2")} ${ldg("%f1", "%y", "%i", "%d3")} mul.f32 %f1, %f1, %f0; ${red("%f1", "%gw", "%r3")}
+    setp.eq.u64 %q1, %gy, 0; @%q1 bra DONE; ${ldg("%f2", "%w", "%r3", "%d4")} ${ldg("%f3", "%gy", "%i", "%d5")} fma.rn.f32 %f3, %f2, %f0, %f3; ${stg("%f3", "%gy", "%i")}`,
+  ],
   adamw: [
     "w:p g:p m:p v:p n:u lr:f b1:f b2:f eps:f wd:f k:f c1:f c2:f",
     `${ldg("%f0", "%g", "%i")} mul.f32 %f0, %f0, %k;
@@ -203,7 +232,9 @@ export const KERNEL_NAMES = Object.keys(defs);
 export const makeOps = (c: any, fns: Record<string, bigint>, ck: (r: number, what: string) => void, fp8 = false): DeviceOps => {
   const pool = new Map<number, bigint[]>(),
     live = new Set<Dev>(),
-    attached: Tensor[] = [];
+    attached: Tensor[] = [],
+    used = new Map<number, number>(); // pool size -> the last pass that asked for it
+  let pass = 0;
   let params: Tensor[] = [];
   const cell = new BigUint64Array(1),
     slots = new BigUint64Array(16),
@@ -220,6 +251,12 @@ export const makeOps = (c: any, fns: Record<string, bigint>, ck: (r: number, wha
   const fits = (bytes: number) => ops.reserve === undefined || (c.cuMemGetInfo_v2(info, info.subarray(1)), Number(info[0]) - bytes >= ops.reserve);
   const alloc = (bytes: number): Dev => {
     bytes = Math.max(4, bytes);
+    if (bytes > 1024) {
+      // routed MoE rows give new sizes every step: 8 sizes per power of two, so the pool can reuse them
+      const s = 2 ** (Math.floor(Math.log2(bytes)) - 3);
+      bytes = Math.ceil(bytes / s) * s;
+    }
+    used.set(bytes, pass);
     let p = pool.get(bytes)?.pop();
     if (p === undefined) {
       if (!fits(bytes) || c.cuMemAlloc_v2(cell, bytes) !== 0) {
@@ -316,6 +353,17 @@ export const makeOps = (c: any, fns: Record<string, bigint>, ck: (r: number, wha
     if (gb && tb) mm(gb.p, g, dev(a).p, N, M, K, 1, 0, 1, batch, M * N, M * K, K * N);
     else if (gb) mm(gb.p, dev(a).p, g, K, M, N, 1, 0, 1, batch, M * K, M * N, K * N);
   };
+  const fetch = (d: Dev) => (n: number) => {
+    const h = new Float32Array(n);
+    ck(c.cuMemcpyDtoH_v2(h, d.p, n * 4), "download");
+    return h;
+  };
+  /** `t`'s grad += a host array */
+  const addGrad = (t: Tensor, h: Float32Array) => {
+    const d = put(h);
+    L("axpy", h.length, gd(t).p, d.p, 1, h.length);
+    release(d);
+  };
   const release = (d: Dev) => {
     live.delete(d);
     (pool.get(d.bytes) ?? pool.set(d.bytes, []).get(d.bytes)!).push(d.p);
@@ -344,6 +392,13 @@ export const makeOps = (c: any, fns: Record<string, bigint>, ck: (r: number, wha
         (pool.get(d.bytes) ?? pool.set(d.bytes, []).get(d.bytes)!).push(d.p);
       }
       live.clear();
+      // sizes nothing has asked for in a while go back to the device (MoE row counts drift from step to step)
+      pass++;
+      for (const [size, ps] of pool)
+        if (pass - used.get(size)! > 8) {
+          for (const p of ps) c.cuMemFree_v2(p);
+          pool.delete(size);
+        }
       attached.length = 0;
       params = [];
     },
@@ -387,7 +442,7 @@ export const makeOps = (c: any, fns: Record<string, bigint>, ck: (r: number, wha
                 o.c2,
               );
           });
-          ck(c.cuMemcpyDtoH_v2(hw, w.p, w.bytes), "download"); // blocks until the kernels are done
+          ck(c.cuMemcpyDtoH_v2(hw, w.p, hw.byteLength), "download"); // blocks until the kernels are done
           ps.forEach((p, i) => {
             if (p.grad) p.data.set(hw.subarray(offs[i]!, offs[i]! + p.size));
           });
@@ -620,6 +675,44 @@ export const makeOps = (c: any, fns: Record<string, bigint>, ck: (r: number, wha
         out = alloc(n * 4);
       L("emb", n, out.p, dt.p, di.p, n, D);
       return mk(out, [ids.length, D], [table], (g) => L("embb", n, gd(table).p, di.p, g.p, n, D));
+    },
+    softCrossEntropy(logits, probs) {
+      const [N, V] = logits.shape as [number, number],
+        dl = dev(logits),
+        dq = dev(probs),
+        p = alloc(logits.size * 4),
+        loss = zeros(4);
+      L("sxent", N * 32, p.p, dq.p, loss.p, dl.p, N * 32, V, 1 / N);
+      return mk(loss, [1], [logits], (g) => L("sxentb", logits.size, gd(logits).p, p.p, dq.p, g.p, logits.size, 1 / N));
+    },
+    host(input, out, shape, back) {
+      const d = put(out);
+      return mk(d, shape, [input], (g) => addGrad(input, back(fetch(g)(out.length))));
+    },
+    combine(gates, ys, rows, slots, N) {
+      const K = gates.shape[1]!,
+        D = ys[0]!.shape[1]!,
+        gv = gates.data,
+        out = zeros(N * D * 4);
+      const ups = ys.map((y, e) => {
+        const r = put(rows[e]!),
+          w = put(Float32Array.from(rows[e]!, (t, i) => gv[t * K + slots[e]![i]!]!)),
+          n = y.size;
+        L("combf", n, out.p, dev(y).p, r.p, w.p, n, D);
+        return { r, w };
+      });
+      return mk(out, [N, D], [gates, ...ys], (g) => {
+        const gg = new Float32Array(gates.size);
+        ys.forEach((y, e) => {
+          const gw = zeros(rows[e]!.length * 4),
+            n = y.size;
+          L("combb", n, y.requiresGrad ? gd(y).p : 0n, gw.p, g.p, dev(y).p, ups[e]!.r.p, ups[e]!.w.p, n, D);
+          const h = fetch(gw)(rows[e]!.length);
+          rows[e]!.forEach((t, i) => (gg[t * K + slots[e]![i]!]! += h[i]!));
+          release(gw);
+        });
+        if (gates.requiresGrad) addGrad(gates, gg);
+      });
     },
     crossEntropy(logits, targets) {
       const V = logits.shape[1]!,

@@ -335,8 +335,11 @@ export const crossEntropy = (logits: Tensor, targets: Int32Array) => {
 };
 
 /** Cross entropy against a full target distribution (rows of `probs`), for distillation. */
-export const softCrossEntropy = (logits: Tensor, probs: Float32Array) => {
-  const V = logits.shape[1]!,
+export const softCrossEntropy = (logits: Tensor, target: Tensor) => {
+  const d = onDev(logits);
+  if (d) return d.softCrossEntropy(logits, target);
+  const probs = target.data,
+    V = logits.shape[1]!,
     N = logits.shape[0]!,
     p = new Float32Array(logits.size);
   let loss = 0;

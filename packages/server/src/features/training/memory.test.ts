@@ -73,3 +73,30 @@ test("large outputs are sliced without being asked, small ones are not", () => {
   expect(lossRows({ ...cfg, vocab: 256 })).toBeGreaterThan(100_000);
   expect(lossRows({ ...cfg, lossChunk: 5 })).toBe(5);
 });
+
+test.skipIf(!cudaAvailable())("distillation and MoE steps on the device match the cpu", async () => {
+  const { computeGrads } = await import("./app/step.ts");
+  const cfg = { vocab: 97, ctx: 40, dim: 72, heads: 4, layers: 2 },
+    moe = { experts: 3, topk: 2 },
+    teacher = new GPT({ ...cfg, dim: 96 }, 5),
+    kd = { teacher, alpha: 0.4, temp: 2 };
+  const x = Int32Array.from({ length: 74 }, (_, i) => (i * 7) % 97),
+    y = Int32Array.from({ length: 74 }, (_, i) => (i * 5 + 1) % 97),
+    batch = { x, y, B: 2, T: 37 };
+  for (const [extra, teach] of [
+    [{}, kd],
+    [{ lossChunk: 7 }, kd],
+    [{ moe }, undefined],
+    [{ moe, lossChunk: 7, headCheckpoint: true }, undefined],
+    [{ moe, microBatch: 1 }, kd],
+  ] as const) {
+    const m = new GPT({ ...cfg, ...extra }, 3);
+    setBackend(cpu);
+    const want = computeGrads(m, batch, teach);
+    useBackend("cuda");
+    const got = computeGrads(m, batch, teach);
+    setBackend(cpu);
+    expect(Math.abs(got.loss - want.loss)).toBeLessThan(1e-4);
+    close(want.grads, got.grads, 2e-4);
+  }
+});
