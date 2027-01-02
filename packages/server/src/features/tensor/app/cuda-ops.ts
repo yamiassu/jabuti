@@ -307,7 +307,8 @@ export const makeOps = (c: any, fns: Record<string, bigint>, ck: (r: number, wha
       gb = b.requiresGrad ? gd(b) : null;
     if (f8) {
       if (ga) mm8(ga.p, g, dev(b).p, M, N, K, 0, +!tb, 1, 1, 0); // g (E5M2) . W^T
-      if (gb && tb) mm8(gb.p, g, dev(a).p, N, M, K, 1, 0, 1, 1, 0); // g^T . a
+      if (gb && tb)
+        mm8(gb.p, g, dev(a).p, N, M, K, 1, 0, 1, 1, 0); // g^T . a
       else if (gb) mm8(gb.p, dev(a).p, g, K, M, N, 1, 0, 1, 0, 1); // a^T . g
       return;
     }
@@ -432,21 +433,27 @@ export const makeOps = (c: any, fns: Record<string, bigint>, ck: (r: number, wha
         shape = y.shape,
         rg = y.requiresGrad;
       drop(mark, from, [kept]);
-      return mk(kept, shape, [x], (g) => {
-        const m2 = new Set(live),
-          f2 = attached.length,
-          xi = deviceLeaf(dx, x.shape, x.requiresGrad),
-          r = fn(xi);
-        r.gdev = zeros(r.size * 4);
-        L("axpy", r.size, r.gdev.p, g.p, 1, r.size); // own copy: the replay releases it as it goes, `g` belongs to the caller
-        if (rg) r.backward();
-        if (x.requiresGrad && xi.gdev) {
-          L("axpy", n, gd(x).p, xi.gdev.p, 1, n);
-          release(xi.gdev);
-          xi.gdev = null;
-        }
-        drop(m2, f2, []);
-      }, rg);
+      return mk(
+        kept,
+        shape,
+        [x],
+        (g) => {
+          const m2 = new Set(live),
+            f2 = attached.length,
+            xi = deviceLeaf(dx, x.shape, x.requiresGrad),
+            r = fn(xi);
+          r.gdev = zeros(r.size * 4);
+          L("axpy", r.size, r.gdev.p, g.p, 1, r.size); // own copy: the replay releases it as it goes, `g` belongs to the caller
+          if (rg) r.backward();
+          if (x.requiresGrad && xi.gdev) {
+            L("axpy", n, gd(x).p, xi.gdev.p, 1, n);
+            release(xi.gdev);
+            xi.gdev = null;
+          }
+          drop(m2, f2, []);
+        },
+        rg,
+      );
     },
     spent(t) {
       if (t.gdev && t.backFn) {

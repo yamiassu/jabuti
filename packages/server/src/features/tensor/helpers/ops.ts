@@ -125,9 +125,7 @@ const product = (out: Float32Array, a: Float32Array, b: Float32Array, M: number,
     k = be.kernels;
   if (fp8) k!.matmulBatch(out, fq(a, M, K, 1, 128, 0), fq(b, tb ? N : K, tb ? K : N, 128, 128, 0), M, K, N, false, tb, acc, 1, M * K, K * N, M * N);
   else if (k) k.matmulBatch(out, a, b, M, K, N, false, tb, acc, batch, M * K, K * N, M * N);
-  else
-    for (let i = 0; i < batch; i++)
-      be.matmul(out.subarray(i * M * N, (i + 1) * M * N), a.subarray(i * M * K, (i + 1) * M * K), b.subarray(i * K * N, (i + 1) * K * N), M, K, N, false, tb, acc);
+  else for (let i = 0; i < batch; i++) be.matmul(out.subarray(i * M * N, (i + 1) * M * N), a.subarray(i * M * K, (i + 1) * M * K), b.subarray(i * K * N, (i + 1) * K * N), M, K, N, false, tb, acc);
 };
 
 /** Operand rounded to FP8 with per-tile scales (activations 1x128, weights 128x128, gradients E5M2); a fresh array, recomputed in backward instead of kept. */
