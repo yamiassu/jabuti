@@ -252,8 +252,8 @@ export const makeOps = (c: any, fns: Record<string, bigint>, ck: (r: number, wha
     return t.dev;
   };
   const gd = (t: Tensor) => (t.gdev ??= zeros(t.size * 4));
-  const mk = (d: Dev, shape: number[], parents: Tensor[], back: (g: Dev) => void) => {
-    const t = opDev(d, shape, parents, back);
+  const mk = (d: Dev, shape: number[], parents: Tensor[], back: (g: Dev) => void, needs?: boolean) => {
+    const t = opDev(d, shape, parents, back, needs);
     attached.push(t);
     return t;
   };
@@ -295,6 +295,26 @@ export const makeOps = (c: any, fns: Record<string, bigint>, ck: (r: number, wha
     quant(fb, qb.p, sb.p, b, N, Rn, tb ? K : 1, tb ? 1 : N); // Bt[n, k]
     run(`g8_${fa}${fb}`, [Math.ceil(N / 64), Math.ceil(M / 64), 1], [128, 1], [o, qa.p, sa.p, qb.p, sb.p, M, N, Kp, acc]);
     [qa, sa, qb, sb].forEach(release); // the stream is in order, so the next op may reuse them straight away
+  };
+  /** `o` (+)= a · b (bᵀ with `tb`), on the tensor cores when `f8`. */
+  const product = (o: bigint, a: bigint, b: bigint, M: number, K: number, N: number, batch: number, tb: boolean, acc: number, f8: boolean) => {
+    if (f8) mm8(o, a, b, M, K, N, 0, +tb, acc, 0, 0);
+    else mm(o, a, b, M, K, N, 0, +tb, acc, batch, M * K, K * N, M * N);
+  };
+  /** Backward of `product` on the output's grad `g`. */
+  const productBack = (g: bigint, a: Tensor, b: Tensor, M: number, K: number, N: number, batch: number, tb: boolean, f8: boolean) => {
+    const ga = a.requiresGrad ? gd(a) : null,
+      gb = b.requiresGrad ? gd(b) : null;
+    if (f8) {
+      if (ga) mm8(ga.p, g, dev(b).p, M, N, K, 0, +!tb, 1, 1, 0); // g (E5M2) . W^T
+      if (gb && tb)
+        mm8(gb.p, g, dev(a).p, N, M, K, 1, 0, 1, 1, 0); // g^T . a
+      else if (gb) mm8(gb.p, dev(a).p, g, K, M, N, 1, 0, 1, 0, 1); // a^T . g
+      return;
+    }
+    if (ga) mm(ga.p, g, dev(b).p, M, N, K, 0, +!tb, 1, batch, M * N, K * N, M * K);
+    if (gb && tb) mm(gb.p, g, dev(a).p, N, M, K, 1, 0, 1, batch, M * N, M * K, K * N);
+    else if (gb) mm(gb.p, dev(a).p, g, K, M, N, 1, 0, 1, batch, M * K, M * N, K * N);
   };
   const release = (d: Dev) => {
     live.delete(d);
@@ -413,21 +433,27 @@ export const makeOps = (c: any, fns: Record<string, bigint>, ck: (r: number, wha
         shape = y.shape,
         rg = y.requiresGrad;
       drop(mark, from, [kept]);
-      return mk(kept, shape, [x], (g) => {
-        const m2 = new Set(live),
-          f2 = attached.length,
-          xi = deviceLeaf(dx, x.shape, x.requiresGrad),
-          r = fn(xi);
-        r.gdev = zeros(r.size * 4);
-        L("axpy", r.size, r.gdev.p, g.p, 1, r.size); // own copy: the replay releases it as it goes, `g` belongs to the caller
-        if (rg) r.backward();
-        if (x.requiresGrad && xi.gdev) {
-          L("axpy", n, gd(x).p, xi.gdev.p, 1, n);
-          release(xi.gdev);
-          xi.gdev = null;
-        }
-        drop(m2, f2, []);
-      });
+      return mk(
+        kept,
+        shape,
+        [x],
+        (g) => {
+          const m2 = new Set(live),
+            f2 = attached.length,
+            xi = deviceLeaf(dx, x.shape, x.requiresGrad),
+            r = fn(xi);
+          r.gdev = zeros(r.size * 4);
+          L("axpy", r.size, r.gdev.p, g.p, 1, r.size); // own copy: the replay releases it as it goes, `g` belongs to the caller
+          if (rg) r.backward();
+          if (x.requiresGrad && xi.gdev) {
+            L("axpy", n, gd(x).p, xi.gdev.p, 1, n);
+            release(xi.gdev);
+            xi.gdev = null;
+          }
+          drop(m2, f2, []);
+        },
+        rg,
+      );
     },
     spent(t) {
       if (t.gdev && t.backFn) {
@@ -495,9 +521,9 @@ export const makeOps = (c: any, fns: Record<string, bigint>, ck: (r: number, wha
       L("transp", n, out.p, da.p, R, C, n, 0);
       return mk(out, [...a.shape.slice(0, -2), C, R], [a], (g) => L("transp", n, gd(a).p, g.p, C, R, n, 1));
     },
-    matmul(a, b) {
+    matmul(a, b, tb = false) {
       const [M, K] = a.shape.slice(-2) as [number, number],
-        N = b.shape[b.shape.length - 1]!,
+        N = b.shape[b.shape.length - (tb ? 2 : 1)]!,
         shared = b.shape.length === 2;
       const prod = (s: number[]) => s.reduce((x, y) => x * y, 1);
       if (!shared && prod(a.shape.slice(0, -2)) !== prod(b.shape.slice(0, -2))) throw new Error(`matmul batch ${a.shape} x ${b.shape}`);
@@ -507,19 +533,15 @@ export const makeOps = (c: any, fns: Record<string, bigint>, ck: (r: number, wha
         db = dev(b),
         out = alloc((shared ? Mt : batch * M) * N * 4);
       const f8 = fp8 && shared; // weight matmuls only; attention's batched activation-by-activation ones stay f32
-      if (f8) mm8(out.p, da.p, db.p, Mt, K, N, 0, 0, 0, 0, 0);
-      else mm(out.p, da.p, db.p, Mt, K, N, 0, 0, 0, batch, Mt * K, K * N, Mt * N);
-      return mk(out, [...a.shape.slice(0, -1), N], [a, b], (g) => {
-        const ga = a.requiresGrad ? gd(a) : null,
-          gb = b.requiresGrad ? gd(b) : null;
-        if (f8) {
-          if (ga) mm8(ga.p, g.p, db.p, Mt, N, K, 0, 1, 1, 1, 0); // g (E5M2) . W^T
-          if (gb) mm8(gb.p, da.p, g.p, K, Mt, N, 1, 0, 1, 0, 1); // a^T . g
-          return;
-        }
-        if (ga) mm(ga.p, g.p, db.p, Mt, N, K, 0, 1, 1, batch, Mt * N, K * N, Mt * K);
-        if (gb) mm(gb.p, da.p, g.p, K, Mt, N, 1, 0, 1, batch, Mt * K, Mt * N, K * N);
-      });
+      product(out.p, da.p, db.p, Mt, K, N, batch, tb, 0, f8);
+      return mk(out, [...a.shape.slice(0, -1), N], [a, b], (g) => productBack(g.p, a, b, Mt, K, N, batch, tb, f8));
+    },
+    matmulSum(as, ws) {
+      const [M, K] = as[0]!.shape as [number, number],
+        N = ws[0]!.shape[1]!,
+        out = alloc(M * N * 4);
+      as.forEach((a, i) => product(out.p, dev(a).p, dev(ws[i]!).p, M, K, N, 1, false, i ? 1 : 0, fp8));
+      return mk(out, [M, N], [...as, ...ws], (g) => as.forEach((a, i) => productBack(g.p, a, ws[i]!, M, K, N, 1, false, fp8)));
     },
     attention(q, k, v, scale, span) {
       const [B, T, hs] = q.shape as [number, number, number],

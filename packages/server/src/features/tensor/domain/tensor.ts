@@ -80,9 +80,9 @@ export const deviceLeaf = (dev: Dev, shape: number[], requiresGrad: boolean) => 
   return t;
 };
 
-/** Like `op`, for a result that lives on the device. Its `.data` is downloaded the first time someone reads it. */
-export const opDev = (dev: Dev, shape: number[], parents: Tensor[], back: (g: Dev) => void) => {
-  const rg = recording && parents.some((p) => p.requiresGrad);
+/** Like `op`, for a result that lives on the device. Its `.data` is downloaded the first time someone reads it.
+ *  `rg`: set by a checkpoint, whose result can need a grad its input does not (adapters inside the block, on a frozen base). */
+export const opDev = (dev: Dev, shape: number[], parents: Tensor[], back: (g: Dev) => void, rg = recording && parents.some((p) => p.requiresGrad)) => {
   const out = new Tensor(EMPTY, shape, rg, rg ? parents : []);
   out.dev = dev;
   let host: Float32Array | undefined;

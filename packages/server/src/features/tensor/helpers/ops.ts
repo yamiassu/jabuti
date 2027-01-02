@@ -119,52 +119,85 @@ export const transpose = (a: Tensor) => {
   });
 };
 
-/** a [..., M, K] x b [K, N] (shared weight) or b [..., K, N] (same batch dims). */
-export const matmul = (a: Tensor, b: Tensor) => {
+/** `out` (+)= a · b, or a · bᵀ with `tb` (b stored [N, K]); `batch` products laid out one after the other. */
+const product = (out: Float32Array, a: Float32Array, b: Float32Array, M: number, K: number, N: number, batch: number, tb: boolean, acc: boolean, fp8: boolean) => {
+  const be = backend(),
+    k = be.kernels;
+  if (fp8) k!.matmulBatch(out, fq(a, M, K, 1, 128, 0), fq(b, tb ? N : K, tb ? K : N, 128, 128, 0), M, K, N, false, tb, acc, 1, M * K, K * N, M * N);
+  else if (k) k.matmulBatch(out, a, b, M, K, N, false, tb, acc, batch, M * K, K * N, M * N);
+  else for (let i = 0; i < batch; i++) be.matmul(out.subarray(i * M * N, (i + 1) * M * N), a.subarray(i * M * K, (i + 1) * M * K), b.subarray(i * K * N, (i + 1) * K * N), M, K, N, false, tb, acc);
+};
+
+/** Operand rounded to FP8 with per-tile scales (activations 1x128, weights 128x128, gradients E5M2); a fresh array, recomputed in backward instead of kept. */
+const fq = (x: Float32Array, rows: number, cols: number, tr: number, tc: number, fmt: 0 | 1) => {
+  const o = new Float32Array(x.length);
+  backend().kernels!.fq(o, x, rows, cols, tr, tc, fmt);
+  return o;
+};
+
+/** Weight matmuls only run in FP8: attention scores and the like stay in f32. */
+const inFp8 = (shared: boolean) => !!(backend().fp8 && backend().kernels && shared);
+
+/** Backward of `product`: adds g·bᵀ into `a`'s grad and aᵀ·g into `b`'s (the transposes of both when `tb`). */
+const productBack = (g: Float32Array, a: Tensor, b: Tensor, M: number, K: number, N: number, batch: number, tb: boolean, fp8: boolean) => {
+  const be = backend(),
+    k = be.kernels,
+    ga = a.requiresGrad ? a.ensureGrad() : null,
+    gb = b.requiresGrad ? b.ensureGrad() : null;
+  if (fp8) {
+    // both gradient operands tiled along the dim they sum over
+    if (ga) k!.matmulBatch(ga, fq(g, M, N, 1, 128, 1), fq(b.data, tb ? N : K, tb ? K : N, 128, 128, 0), M, N, K, false, !tb, true, 1, M * N, K * N, M * K);
+    if (gb) {
+      const qa = fq(a.data, M, K, 128, 1, 0),
+        qg = fq(g, M, N, 128, 1, 1);
+      if (tb) k!.matmulBatch(gb, qg, qa, N, M, K, true, false, true, 1, M * N, M * K, K * N);
+      else k!.matmulBatch(gb, qa, qg, K, M, N, true, false, true, 1, M * K, M * N, K * N);
+    }
+    return;
+  }
+  if (k) {
+    if (ga) k.matmulBatch(ga, g, b.data, M, N, K, false, !tb, true, batch, M * N, K * N, M * K);
+    if (gb && tb) k.matmulBatch(gb, g, a.data, N, M, K, true, false, true, batch, M * N, M * K, K * N);
+    else if (gb) k.matmulBatch(gb, a.data, g, K, M, N, true, false, true, batch, M * K, M * N, K * N);
+    return;
+  }
+  for (let i = 0; i < batch; i++) {
+    const gi = g.subarray(i * M * N, (i + 1) * M * N),
+      ai = a.data.subarray(i * M * K, (i + 1) * M * K),
+      bi = b.data.subarray(i * K * N, (i + 1) * K * N);
+    if (ga) be.matmul(ga.subarray(i * M * K, (i + 1) * M * K), gi, bi, M, N, K, false, !tb, true);
+    if (gb && tb) be.matmul(gb.subarray(i * K * N, (i + 1) * K * N), gi, ai, N, M, K, true, false, true);
+    else if (gb) be.matmul(gb.subarray(i * K * N, (i + 1) * K * N), ai, gi, K, M, N, true, false, true);
+  }
+};
+
+/** a [..., M, K] x b [K, N] (shared weight) or b [..., K, N] (same batch dims). `tb`: a · bᵀ with a shared b [N, K], without making the transpose. */
+export const matmul = (a: Tensor, b: Tensor, tb = false) => {
   const [M, K] = a.shape.slice(-2) as [number, number],
-    N = b.shape[b.shape.length - 1]!;
-  if (b.shape[b.shape.length - 2] !== K) throw new Error(`matmul ${a.shape} x ${b.shape}`);
+    N = b.shape[b.shape.length - (tb ? 2 : 1)]!;
+  if (b.shape[b.shape.length - (tb ? 1 : 2)] !== K || (tb && b.shape.length !== 2)) throw new Error(`matmul ${a.shape} x ${b.shape}`);
   const d = onDev(a, b);
-  if (d) return d.matmul(a, b);
+  if (d) return d.matmul(a, b, tb);
   const shared = b.shape.length === 2;
   if (!shared && prod(a.shape.slice(0, -2)) !== prod(b.shape.slice(0, -2))) throw new Error(`matmul batch ${a.shape} x ${b.shape}`);
   const batch = shared ? 1 : a.size / (M * K),
-    Mt = shared ? a.size / K : M; // shared: fold batch into rows
-  const out = new Float32Array((shared ? Mt : batch * M) * N),
-    be = backend(),
-    k = be.kernels;
-  const fp8 = !!(be.fp8 && k && shared); // weight matmuls only: attention scores and the like stay in f32
-  /** operand rounded to FP8 with per-tile scales (activations 1x128, weights 128x128, gradients E5M2); a fresh array, recomputed in backward instead of kept */
-  const fq = (x: Float32Array, rows: number, cols: number, tr: number, tc: number, fmt: 0 | 1) => {
-    const o = new Float32Array(x.length);
-    k!.fq(o, x, rows, cols, tr, tc, fmt);
-    return o;
-  };
-  if (fp8) k!.matmulBatch(out, fq(a.data, Mt, K, 1, 128, 0), fq(b.data, K, N, 128, 128, 0), Mt, K, N, false, false, false, 1, Mt * K, K * N, Mt * N);
-  else if (k) k.matmulBatch(out, a.data, b.data, Mt, K, N, false, false, false, batch, Mt * K, K * N, Mt * N);
-  else
-    for (let i = 0; i < batch; i++)
-      be.matmul(out.subarray(i * Mt * N, (i + 1) * Mt * N), a.data.subarray(i * Mt * K, (i + 1) * Mt * K), b.data.subarray(i * K * N, (i + 1) * K * N), Mt, K, N, false, false, false);
-  return op(out, [...a.shape.slice(0, -1), N], [a, b], (g) => {
-    const ga = a.requiresGrad ? a.ensureGrad() : null,
-      gb = b.requiresGrad ? b.ensureGrad() : null;
-    if (fp8) {
-      // dgrad = g·Wᵀ (g tiled along N), wgrad = aᵀ·g (both tiled along the rows they sum over)
-      if (ga) k!.matmulBatch(ga, fq(g, Mt, N, 1, 128, 1), fq(b.data, K, N, 128, 128, 0), Mt, N, K, false, true, true, 1, Mt * N, K * N, Mt * K);
-      if (gb) k!.matmulBatch(gb, fq(a.data, Mt, K, 128, 1, 0), fq(g, Mt, N, 128, 1, 1), K, Mt, N, true, false, true, 1, Mt * K, Mt * N, K * N);
-      return;
-    }
-    if (k) {
-      if (ga) k.matmulBatch(ga, g, b.data, Mt, N, K, false, true, true, batch, Mt * N, K * N, Mt * K);
-      if (gb) k.matmulBatch(gb, a.data, g, K, Mt, N, true, false, true, batch, Mt * K, Mt * N, K * N);
-      return;
-    }
-    for (let i = 0; i < batch; i++) {
-      const gi = g.subarray(i * Mt * N, (i + 1) * Mt * N);
-      if (ga) be.matmul(ga.subarray(i * Mt * K, (i + 1) * Mt * K), gi, b.data.subarray(i * K * N, (i + 1) * K * N), Mt, N, K, false, true, true);
-      if (gb) be.matmul(gb.subarray(i * K * N, (i + 1) * K * N), a.data.subarray(i * Mt * K, (i + 1) * Mt * K), gi, K, Mt, N, true, false, true);
-    }
-  });
+    Mt = shared ? a.size / K : M, // shared: fold batch into rows
+    fp8 = inFp8(shared),
+    out = new Float32Array((shared ? Mt : batch * M) * N);
+  product(out, a.data, b.data, Mt, K, N, batch, tb, false, fp8);
+  return op(out, [...a.shape.slice(0, -1), N], [a, b], (g) => productBack(g, a, b, Mt, K, N, batch, tb, fp8));
+};
+
+/** Σ as[i] · ws[i] ([M, K] x shared [K, N] each) in one output buffer, instead of a product and a partial sum per term. */
+export const matmulSum = (as: Tensor[], ws: Tensor[]) => {
+  const d = onDev(...as, ...ws);
+  if (d) return d.matmulSum(as, ws);
+  const [M, K] = as[0]!.shape as [number, number],
+    N = ws[0]!.shape[1]!,
+    fp8 = inFp8(true),
+    out = new Float32Array(M * N);
+  as.forEach((a, i) => product(out, a.data, ws[i]!.data, M, K, N, 1, false, i > 0, fp8));
+  return op(out, [M, N], [...as, ...ws], (g) => as.forEach((a, i) => productBack(g, a, ws[i]!, M, K, N, 1, false, fp8)));
 };
 
 /** Softmax over the last dim. */

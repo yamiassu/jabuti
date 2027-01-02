@@ -27,14 +27,22 @@ const softmaxRows = (lg: Float32Array, V: number, temp: number) => {
   return out;
 };
 
+/** floats of logits alive at once before the loss is sliced: 128 MiB, three times that with the softmax and the gradient */
+const LOGITS_CAP = 2 ** 25;
+
+/** Rows of logits the loss is computed over at a time: the setting, else what keeps [rows, vocab] under `LOGITS_CAP`. */
+export const lossRows = (cfg: GPT["cfg"]) => cfg.lossChunk || Math.max(64, Math.floor(LOGITS_CAP / cfg.vocab));
+
 /** The loss with only `rows` rows of logits alive at a time: each slice is computed, reduced to a scalar and dropped, then recomputed alone in backward. Same value as the whole-batch loss (distillation included). */
 const chunkedLoss = (model: GPT, b: Batch, kd: Distill | undefined, rows: number) => {
   const N = b.B * b.T,
     h = model.hidden(b.x, b.B, b.T),
-    th = kd ? kd.teacher.hidden(b.x, b.B, b.T) : null;
+    th = kd ? kd.teacher.hidden(b.x, b.B, b.T) : null,
+    // equal slices when N allows: the device pool only reuses a buffer of the exact size, so an odd last slice costs a second set
+    step = Math.ceil(N / Math.ceil(N / rows));
   let total: Tensor | null = null;
-  for (let s = 0; s < N; s += rows) {
-    const e = Math.min(N, s + rows),
+  for (let s = 0; s < N; s += step) {
+    const e = Math.min(N, s + step),
       ids = Int32Array.from({ length: e - s }, (_, i) => s + i),
       w = (e - s) / N;
     const part = checkpoint((hx) => {
@@ -90,7 +98,7 @@ export const leaner = (cfg: GPT["cfg"], B: number) => {
   else if (!cfg.checkpoint && !cfg.moe) cfg.checkpoint = true;
   else if (!cfg.headCheckpoint || !cfg.lossChunk) {
     cfg.headCheckpoint = true;
-    cfg.lossChunk = 1024;
+    cfg.lossChunk = Math.min(1024, lossRows(cfg));
   } else if (cfg.lossChunk > 64) cfg.lossChunk = Math.ceil(cfg.lossChunk / 2);
   else return false;
   return true;
@@ -246,8 +254,8 @@ const gradsOnce = (model: GPT, b: Batch, kd?: Distill) => {
     ce = NaN; // ce: the loss without the MoE balance term, which is what gets reported
   try {
     const loss = bench.span("forward", () => {
-      const rows = model.cfg.lossChunk;
-      if (rows && b.B * b.T > rows) {
+      const rows = lossRows(model.cfg);
+      if (b.B * b.T > rows) {
         // the output head one slice at a time; the MoE balance term is added on top, scaled like the hard loss
         const part = chunkedLoss(model, b, kd, rows),
           bal = model.aux ? scale(model.aux, (model.cfg.moe!.aux ?? 0.01) * (kd ? kd.alpha : 1)) : null;
